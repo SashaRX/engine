@@ -133,6 +133,28 @@ describe('WasmModule', function () {
             expect(await second).to.deep.equal({ instance: 'instance' });
         });
 
+        it('serves a request the error handler makes for a new configuration', async function () {
+            const name = uniqueName();
+            let retry = null;
+            WasmModule.setConfig(name, {
+                glueUrl: 'glue.js',
+                wasmUrl: 'module.wasm',
+                errorHandler() {
+                    // retry from the handler, with another script
+                    WasmModule.setConfig(name, { glueUrl: 'glue2.js', wasmUrl: 'module.wasm', errorHandler() {} });
+                    retry = request(name);
+                }
+            });
+            const first = request(name);
+            failScript(0);
+            expect((await first).error).to.contain('glue.js');
+
+            loadScript(1, () => {
+                window[name] = () => Promise.resolve('instance');
+            });
+            expect(await retry).to.deep.equal({ instance: 'instance' });
+        });
+
         it('keeps a request without an error callback for a later successful load', async function () {
             const name = uniqueName();
             WasmModule.setConfig(name, { glueUrl: 'glue.js', wasmUrl: 'module.wasm', errorHandler() {} });

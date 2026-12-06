@@ -114,16 +114,19 @@ class Impl {
         Impl.loadWasm(moduleName, config, (err, instance) => {
             module.initializing = false;
             if (err) {
+                // the requests with an error callback fail; those without one keep waiting, and are
+                // served by a later attempt, which the next request or configuration starts. They
+                // are taken before the error handler runs, so that a request the handler makes
+                // belongs to the attempt it starts
+                const waiting = module.callbacks;
+                module.callbacks = waiting.filter(request => !request.errorCallback);
+
                 if (config.errorHandler) {
                     config.errorHandler(err);
                 } else {
                     console.error(`failed to initialize module=${moduleName} error=${err}`);
                 }
 
-                // the requests with an error callback fail; those without one keep waiting, and are
-                // served by a later attempt, which the next request or configuration starts
-                const waiting = module.callbacks;
-                module.callbacks = waiting.filter(request => !request.errorCallback);
                 waiting.forEach((request) => {
                     request.errorCallback?.(err);
                 });
