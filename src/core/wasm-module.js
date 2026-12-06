@@ -40,9 +40,16 @@ class Impl {
         document.body.appendChild(s);
     }
 
-    // a non-empty description of an error, as an empty one would read as a success
+    // a non-empty description of an error, as an empty one would read as a success. String() also
+    // describes a symbol, and a value that cannot be described gets the fallback
     static describeError(err) {
-        return `${err?.message ?? err ?? ''}` || 'unknown error';
+        let description = '';
+        try {
+            description = String(err?.message ?? err ?? '');
+        } catch (e) {
+            description = '';
+        }
+        return description || 'unknown error';
     }
 
     // call every request, also when some throw, and then rethrow the first exception
@@ -151,6 +158,11 @@ class Impl {
         }
 
         const config = module.config;
+
+        // a configuration cleared while requests wait leaves them for the next one
+        if (!config) {
+            return;
+        }
         module.initializing = true;
 
         // a configuration without a usable url fails here too, so that no request waits forever

@@ -185,6 +185,27 @@ describe('WasmModule', function () {
             expect(error).to.be.a('string').and.not.equal('');
         });
 
+        it('fails the request when the module rejects with a symbol', async function () {
+            const name = uniqueName();
+            WasmModule.setConfig(name, { glueUrl: 'glue.js', wasmUrl: 'module.wasm', errorHandler() {} });
+            const result = request(name);
+            loadScript(0, () => {
+                window[name] = () => Promise.reject(Symbol('failed'));
+            });
+            expect((await result).error).to.contain('failed');
+        });
+
+        it('loads the module once configured after a configuration was cleared', async function () {
+            const name = uniqueName();
+            const result = request(name);
+            WasmModule.setConfig(name);
+            WasmModule.setConfig(name, { glueUrl: 'glue.js', wasmUrl: 'module.wasm' });
+            loadScript(0, () => {
+                window[name] = () => Promise.resolve('instance');
+            });
+            expect(await result).to.deep.equal({ instance: 'instance' });
+        });
+
         it('propagates the exception of the error handler when the module aborts synchronously', async function () {
             const name = uniqueName();
             WasmModule.setConfig(name, {
