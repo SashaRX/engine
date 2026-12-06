@@ -67,15 +67,15 @@ class Impl {
     // load a wasm module. The callback is called once, with an error or the instance.
     static loadWasm(moduleName, config, callback) {
         let done = false;
-        let callbackException;
+        let callbackThrew = false;
         const finish = (err, instance) => {
             if (!done) {
                 done = true;
                 try {
                     callback(err, instance);
                 } catch (e) {
-                    // remembered, so that it is not taken for an error of the module's factory
-                    callbackException = e;
+                    // flagged, so that it is not taken for an error of the module's factory
+                    callbackThrew = true;
                     throw e;
                 }
             }
@@ -110,7 +110,7 @@ class Impl {
                     });
                 } catch (err) {
                     // an exception of the callbacks a synchronous abort ran propagates
-                    if (err === callbackException) {
+                    if (callbackThrew) {
                         throw err;
                     }
                     finish(Impl.describeError(err), null);

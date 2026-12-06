@@ -169,6 +169,22 @@ describe('WasmModule', function () {
             expect(error).to.be.a('string').and.not.equal('');
         });
 
+        it('fails the request when the module factory throws undefined', async function () {
+            const name = uniqueName();
+            WasmModule.setConfig(name, { glueUrl: 'glue.js', wasmUrl: 'module.wasm', errorHandler() {} });
+            const result = request(name);
+            loadScript(0, () => {
+                // a value without a message, which is also the unset state of the exception kept
+                // from the callbacks
+                const nothing = undefined;
+                window[name] = () => {
+                    throw nothing;
+                };
+            });
+            const { error } = await result;
+            expect(error).to.be.a('string').and.not.equal('');
+        });
+
         it('propagates the exception of the error handler when the module aborts synchronously', async function () {
             const name = uniqueName();
             WasmModule.setConfig(name, {
