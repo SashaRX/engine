@@ -133,6 +133,20 @@ describe('WasmModule', function () {
             expect(await second).to.deep.equal({ instance: 'instance' });
         });
 
+        it('fails the waiting requests also when the error handler throws', async function () {
+            const name = uniqueName();
+            WasmModule.setConfig(name, {
+                glueUrl: 'glue.js',
+                wasmUrl: 'module.wasm',
+                errorHandler() {
+                    throw new Error('handler failed');
+                }
+            });
+            const result = request(name);
+            expect(() => failScript(0)).to.throw('handler failed');
+            expect((await result).error).to.contain('glue.js');
+        });
+
         it('serves a request the error handler makes for a new configuration', async function () {
             const name = uniqueName();
             let retry = null;

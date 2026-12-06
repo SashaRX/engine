@@ -121,15 +121,18 @@ class Impl {
                 const waiting = module.callbacks;
                 module.callbacks = waiting.filter(request => !request.errorCallback);
 
-                if (config.errorHandler) {
-                    config.errorHandler(err);
-                } else {
-                    console.error(`failed to initialize module=${moduleName} error=${err}`);
+                // the requests fail also when the error handler throws
+                try {
+                    if (config.errorHandler) {
+                        config.errorHandler(err);
+                    } else {
+                        console.error(`failed to initialize module=${moduleName} error=${err}`);
+                    }
+                } finally {
+                    waiting.forEach((request) => {
+                        request.errorCallback?.(err);
+                    });
                 }
-
-                waiting.forEach((request) => {
-                    request.errorCallback?.(err);
-                });
             } else {
                 module.instance = instance;
                 const waiting = module.callbacks;
