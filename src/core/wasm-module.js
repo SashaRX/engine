@@ -40,32 +40,52 @@ class Impl {
         document.body.appendChild(s);
     }
 
-    // load a wasm module
+    // load a wasm module. The callback is called once, with an error or the instance.
     static loadWasm(moduleName, config, callback) {
+        let done = false;
+        const finish = (err, instance) => {
+            if (!done) {
+                done = true;
+                callback(err, instance);
+            }
+        };
+
         const loadUrl = (Impl.wasmSupported() && config.glueUrl && config.wasmUrl) ? config.glueUrl : config.fallbackUrl;
         if (loadUrl) {
             Impl.loadScript(loadUrl, (err) => {
                 if (err) {
-                    callback(err, null);
-                } else {
-                    const module = window[moduleName];
+                    finish(err, null);
+                    return;
+                }
 
-                    // clear the module from the global window since we used to store global instance here
-                    window[moduleName] = undefined;
+                const module = window[moduleName];
 
-                    // instantiate the module
+                // clear the module from the global window since we used to store global instance here
+                window[moduleName] = undefined;
+
+                if (typeof module !== 'function') {
+                    finish(`Script='${loadUrl}' did not define module=${moduleName}`, null);
+                    return;
+                }
+
+                // instantiate the module, which can also fail by aborting or rejecting
+                try {
                     module({
                         locateFile: () => config.wasmUrl,
                         onAbort: () => {
-                            callback('wasm module aborted.');
+                            finish('wasm module aborted.', null);
                         }
                     }).then((instance) => {
-                        callback(null, instance);
+                        finish(null, instance);
+                    }, (err) => {
+                        finish(`${err?.message ?? err}`, null);
                     });
+                } catch (err) {
+                    finish(`${err?.message ?? err}`, null);
                 }
             });
         } else {
-            callback('No supported wasm modules found.', null);
+            finish('No supported wasm modules found.', null);
         }
     }
 
@@ -88,30 +108,40 @@ class Impl {
         }
 
         const config = module.config;
+        module.initializing = true;
 
-        if (config.glueUrl || config.wasmUrl || config.fallbackUrl) {
-            module.initializing = true;
-            Impl.loadWasm(moduleName, config, (err, instance) => {
-                if (err) {
-                    if (config.errorHandler) {
-                        config.errorHandler(err);
-                    } else {
-                        console.error(`failed to initialize module=${moduleName} error=${err}`);
-                    }
+        // a configuration without a usable url fails here too, so that no request waits forever
+        Impl.loadWasm(moduleName, config, (err, instance) => {
+            module.initializing = false;
+            if (err) {
+                if (config.errorHandler) {
+                    config.errorHandler(err);
                 } else {
-                    module.instance = instance;
-                    module.callbacks.forEach((callback) => {
-                        callback(instance);
-                    });
+                    console.error(`failed to initialize module=${moduleName} error=${err}`);
                 }
-            });
-        }
+
+                // the requests with an error callback fail; those without one keep waiting, and are
+                // served by a later attempt, which the next request or configuration starts
+                const waiting = module.callbacks;
+                module.callbacks = waiting.filter(request => !request.errorCallback);
+                waiting.forEach((request) => {
+                    request.errorCallback?.(err);
+                });
+            } else {
+                module.instance = instance;
+                const waiting = module.callbacks;
+                module.callbacks = [];
+                waiting.forEach((request) => {
+                    request.callback(instance);
+                });
+            }
+        });
     }
 }
 
 /**
  * @callback ModuleErrorCallback
- * Callback used by {@link WasmModule.setConfig}.
+ * Callback used by {@link WasmModule.setConfig} and {@link WasmModule.getInstance}.
  * @param {string} error - If the instance fails to load this will contain a description of the error.
  * @returns {void}
  */
@@ -184,17 +214,27 @@ class WasmModule {
      * Get a wasm module instance. The instance will be created if necessary and returned
      * in the second parameter to callback.
      *
+     * If the module fails to load, the error callback is called with the error, and the next
+     * request tries to load the module again. A request without an error callback keeps waiting
+     * for a later attempt to succeed.
+     *
      * @param {string} moduleName - Name of the module.
      * @param {ModuleInstanceCallback} callback - The function called when the instance is
      * available.
+     * @param {ModuleErrorCallback} [errorCallback] - The function called if the module fails to
+     * load, after the error handler of the configuration.
+     * @example
+     * const decoder = await new Promise((resolve, reject) => {
+     *     WasmModule.getInstance('ZstdDecoderModule', resolve, err => reject(new Error(err)));
+     * });
      */
-    static getInstance(moduleName, callback) {
+    static getInstance(moduleName, callback, errorCallback) {
         const module = Impl.getModule(moduleName);
 
         if (module.instance) {
             callback(module.instance);
         } else {
-            module.callbacks.push(callback);
+            module.callbacks.push({ callback, errorCallback });
             if (module.config) {
                 // config has been provided, kick off module initialize
                 Impl.initialize(moduleName, module);

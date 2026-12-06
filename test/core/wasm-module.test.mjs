@@ -1,0 +1,170 @@
+import { expect } from 'chai';
+import { restore, stub } from 'sinon';
+
+import { WasmModule } from '../../src/core/wasm-module.js';
+import { decodeIntegerBlind } from '../../src/framework/parsers/sog-integer-blind.js';
+import { jsdomSetup, jsdomTeardown } from '../jsdom.mjs';
+
+// The module state is static, so each test loads a module of its own name.
+let moduleCount = 0;
+const uniqueName = () => `WasmModuleTest${moduleCount++}`;
+
+// A request for a module, as a promise settling with the instance or the error, which fails the
+// test instead of waiting forever when the request never settles.
+const request = (name, timeout = 500) => Promise.race([
+    new Promise((resolve) => {
+        WasmModule.getInstance(name, instance => resolve({ instance }), error => resolve({ error }));
+    }),
+    new Promise((resolve, reject) => {
+        setTimeout(() => reject(new Error(`the request for ${name} did not settle`)), timeout);
+    })
+]);
+
+describe('WasmModule', function () {
+
+    /** @type {HTMLScriptElement[]} */
+    let scripts;
+
+    // The scripts the module appends, loaded or failed by the test. `define` sets the global the
+    // glue script would define before its load event.
+    const loadScript = (index, define) => {
+        define?.();
+        scripts[index].onload();
+    };
+    const failScript = (index) => {
+        scripts[index].onerror();
+    };
+
+    beforeEach(function () {
+        jsdomSetup();
+        scripts = [];
+        stub(document.body, 'appendChild').callsFake((node) => {
+            scripts.push(node);
+            return node;
+        });
+    });
+
+    afterEach(function () {
+        restore();
+        jsdomTeardown();
+    });
+
+    describe('#getInstance', function () {
+
+        it('gives the instance once the module loads', async function () {
+            const name = uniqueName();
+            WasmModule.setConfig(name, { glueUrl: 'glue.js', wasmUrl: 'module.wasm' });
+            const result = request(name);
+            loadScript(0, () => {
+                window[name] = () => Promise.resolve('instance');
+            });
+            expect(await result).to.deep.equal({ instance: 'instance' });
+        });
+
+        it('fails the waiting requests when the glue script fails to load', async function () {
+            const name = uniqueName();
+            const errorHandler = stub();
+            WasmModule.setConfig(name, { glueUrl: 'glue.js', wasmUrl: 'module.wasm', errorHandler });
+            const first = request(name);
+            const second = request(name);
+            failScript(0);
+            const results = await Promise.all([first, second]);
+            for (const result of results) {
+                expect(result.error).to.contain('glue.js');
+            }
+            expect(errorHandler.calledOnce).to.equal(true);
+        });
+
+        it('fails the request when the glue script does not define the module', async function () {
+            const name = uniqueName();
+            WasmModule.setConfig(name, { glueUrl: 'glue.js', wasmUrl: 'module.wasm', errorHandler() {} });
+            const result = request(name);
+            loadScript(0);
+            expect((await result).error).to.contain(name);
+        });
+
+        it('fails the request when the module rejects', async function () {
+            const name = uniqueName();
+            WasmModule.setConfig(name, { glueUrl: 'glue.js', wasmUrl: 'module.wasm', errorHandler() {} });
+            const result = request(name);
+            loadScript(0, () => {
+                window[name] = () => Promise.reject(new Error('instantiate failed'));
+            });
+            expect((await result).error).to.contain('instantiate failed');
+        });
+
+        it('reports an aborted module once, also when it then rejects', async function () {
+            const name = uniqueName();
+            const errorHandler = stub();
+            WasmModule.setConfig(name, { glueUrl: 'glue.js', wasmUrl: 'module.wasm', errorHandler });
+            const result = request(name);
+            loadScript(0, () => {
+                window[name] = ({ onAbort }) => {
+                    onAbort();
+                    return Promise.reject(new Error('aborted'));
+                };
+            });
+            expect((await result).error).to.contain('aborted');
+            await new Promise((resolve) => {
+                setTimeout(resolve, 0);
+            });
+            expect(errorHandler.calledOnce).to.equal(true);
+        });
+
+        it('fails the request for a configuration without a url', async function () {
+            const name = uniqueName();
+            WasmModule.setConfig(name, { errorHandler() {} });
+            expect((await request(name)).error).to.be.a('string');
+            expect(scripts).to.have.lengthOf(0);
+        });
+
+        it('loads the module again for a request after a failure', async function () {
+            const name = uniqueName();
+            WasmModule.setConfig(name, { glueUrl: 'glue.js', wasmUrl: 'module.wasm', errorHandler() {} });
+            const first = request(name);
+            failScript(0);
+            expect((await first).error).to.be.a('string');
+
+            const second = request(name);
+            expect(scripts).to.have.lengthOf(2);
+            loadScript(1, () => {
+                window[name] = () => Promise.resolve('instance');
+            });
+            expect(await second).to.deep.equal({ instance: 'instance' });
+        });
+
+        it('keeps a request without an error callback for a later successful load', async function () {
+            const name = uniqueName();
+            WasmModule.setConfig(name, { glueUrl: 'glue.js', wasmUrl: 'module.wasm', errorHandler() {} });
+            const waiting = new Promise((resolve) => {
+                WasmModule.getInstance(name, resolve);
+            });
+            failScript(0);
+
+            const retry = request(name);
+            loadScript(1, () => {
+                window[name] = () => Promise.resolve('instance');
+            });
+            expect(await retry).to.deep.equal({ instance: 'instance' });
+            expect(await waiting).to.equal('instance');
+        });
+    });
+
+    describe('the ZSTD decoder of SOG integer blind data', function () {
+
+        it('fails the decode when the decoder module fails to load', async function () {
+            WasmModule.setConfig('ZstdDecoderModule', { glueUrl: 'zstd.js', wasmUrl: 'zstd.wasm', errorHandler() {} });
+            const entry = { files: ['blind_0.bin'], format: 'r32u', compression: 'zstd' };
+            const decode = decodeIntegerBlind(entry, new Uint8Array(4), 1, 1);
+            failScript(0);
+            const settled = await Promise.race([
+                decode.then(() => 'resolved', err => err),
+                new Promise((resolve) => {
+                    setTimeout(() => resolve('pending'), 500);
+                })
+            ]);
+            expect(settled).to.be.an('error');
+            expect(settled.message).to.contain('ZSTD decoder');
+        });
+    });
+});
