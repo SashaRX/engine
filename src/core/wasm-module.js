@@ -135,7 +135,9 @@ class Impl {
                 });
             });
         } else {
-            finish('No supported wasm modules found.', null);
+            finish(Impl.wasmSupported() ?
+                `Module=${moduleName} has no glueUrl and wasmUrl, nor a fallbackUrl` :
+                `Module=${moduleName} has no fallbackUrl, and WebAssembly is not supported`, null);
         }
     }
 

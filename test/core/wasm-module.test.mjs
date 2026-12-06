@@ -113,8 +113,9 @@ describe('WasmModule', function () {
 
         it('fails the request for a configuration without a url', async function () {
             const name = uniqueName();
-            WasmModule.setConfig(name, { errorHandler() {} });
-            expect((await request(name)).error).to.be.a('string');
+            WasmModule.setConfig(name, { glueUrl: 'glue.js', errorHandler() {} });
+            const { error } = await request(name);
+            expect(error).to.contain(name).and.contain('wasmUrl').and.contain('fallbackUrl');
             expect(scripts).to.have.lengthOf(0);
         });
 
