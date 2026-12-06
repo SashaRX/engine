@@ -387,7 +387,12 @@ fn modifySplatColor(uv: vec2f, color: ptr<function, vec4f>) {
 }
 
 export async function run(post, progress, expectedHead, requireHardware) {
-    check(pc.revision?.length >= 7 && expectedHead.startsWith(pc.revision), `Unexpected engine revision: ${pc.revision}`);
+    // the build embeds `git rev-parse --short HEAD`, whose length varies, so compare both hashes
+    // over the length of the shorter one
+    const revision = pc.revision ?? '';
+    const length = Math.min(revision.length, expectedHead.length);
+    check(/^[a-f0-9]{7,40}$/.test(revision) && revision.slice(0, length) === expectedHead.slice(0, length),
+        `Unexpected engine revision: ${pc.revision}`);
     const canvas = document.querySelector('#view');
     const device = new pc.WebgpuGraphicsDevice(canvas, { antialias: false, stencil: false, powerPreference: 'high-performance' });
     await device.initWebGpu();
@@ -431,4 +436,7 @@ export async function run(post, progress, expectedHead, requireHardware) {
     } finally {
         app.destroy();
     }
+
+    // reported with the finish, so that a device loss after the last case check still fails the run
+    return { errors };
 }
