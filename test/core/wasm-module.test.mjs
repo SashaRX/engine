@@ -147,6 +147,47 @@ describe('WasmModule', function () {
             expect((await result).error).to.contain('glue.js');
         });
 
+        it('fails every waiting request also when an error callback throws', async function () {
+            const name = uniqueName();
+            WasmModule.setConfig(name, { glueUrl: 'glue.js', wasmUrl: 'module.wasm', errorHandler() {} });
+            WasmModule.getInstance(name, () => {}, () => {
+                throw new Error('callback failed');
+            });
+            const second = request(name);
+            expect(() => failScript(0)).to.throw('callback failed');
+            expect((await second).error).to.contain('glue.js');
+        });
+
+        it('fails the request when the module rejects with an empty error', async function () {
+            const name = uniqueName();
+            WasmModule.setConfig(name, { glueUrl: 'glue.js', wasmUrl: 'module.wasm', errorHandler() {} });
+            const result = request(name);
+            loadScript(0, () => {
+                window[name] = () => Promise.reject(new Error(''));
+            });
+            const { error } = await result;
+            expect(error).to.be.a('string').and.not.equal('');
+        });
+
+        it('propagates the exception of the error handler when the module aborts synchronously', async function () {
+            const name = uniqueName();
+            WasmModule.setConfig(name, {
+                glueUrl: 'glue.js',
+                wasmUrl: 'module.wasm',
+                errorHandler() {
+                    throw new Error('handler failed');
+                }
+            });
+            const result = request(name);
+            expect(() => loadScript(0, () => {
+                window[name] = ({ onAbort }) => {
+                    onAbort();
+                    return new Promise(() => {});
+                };
+            })).to.throw('handler failed');
+            expect((await result).error).to.contain('aborted');
+        });
+
         it('serves a request the error handler makes for a new configuration', async function () {
             const name = uniqueName();
             let retry = null;

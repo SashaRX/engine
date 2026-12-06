@@ -40,13 +40,44 @@ class Impl {
         document.body.appendChild(s);
     }
 
+    // a non-empty description of an error, as an empty one would read as a success
+    static describeError(err) {
+        return `${err?.message ?? err ?? ''}` || 'unknown error';
+    }
+
+    // call every request, also when some throw, and then rethrow the first exception
+    static notify(requests, call) {
+        let failed = false;
+        let exception;
+        requests.forEach((request) => {
+            try {
+                call(request);
+            } catch (e) {
+                if (!failed) {
+                    failed = true;
+                    exception = e;
+                }
+            }
+        });
+        if (failed) {
+            throw exception;
+        }
+    }
+
     // load a wasm module. The callback is called once, with an error or the instance.
     static loadWasm(moduleName, config, callback) {
         let done = false;
+        let callbackException;
         const finish = (err, instance) => {
             if (!done) {
                 done = true;
-                callback(err, instance);
+                try {
+                    callback(err, instance);
+                } catch (e) {
+                    // remembered, so that it is not taken for an error of the module's factory
+                    callbackException = e;
+                    throw e;
+                }
             }
         };
 
@@ -69,20 +100,32 @@ class Impl {
                 }
 
                 // instantiate the module, which can also fail by aborting or rejecting
+                let instantiated;
                 try {
-                    module({
+                    instantiated = module({
                         locateFile: () => config.wasmUrl,
                         onAbort: () => {
                             finish('wasm module aborted.', null);
                         }
-                    }).then((instance) => {
-                        finish(null, instance);
-                    }, (err) => {
-                        finish(`${err?.message ?? err}`, null);
                     });
                 } catch (err) {
-                    finish(`${err?.message ?? err}`, null);
+                    // an exception of the callbacks a synchronous abort ran propagates
+                    if (err === callbackException) {
+                        throw err;
+                    }
+                    finish(Impl.describeError(err), null);
+                    return;
                 }
+
+                if (typeof instantiated?.then !== 'function') {
+                    finish(`Module=${moduleName} did not return a promise`, null);
+                    return;
+                }
+                instantiated.then((instance) => {
+                    finish(null, instance);
+                }, (err) => {
+                    finish(Impl.describeError(err), null);
+                });
             });
         } else {
             finish('No supported wasm modules found.', null);
@@ -121,25 +164,35 @@ class Impl {
                 const waiting = module.callbacks;
                 module.callbacks = waiting.filter(request => !request.errorCallback);
 
-                // the requests fail also when the error handler throws
+                // every request fails also when the error handler or an error callback throws, and
+                // the first exception propagates afterwards
+                let handlerFailed = false;
+                let handlerException;
                 try {
                     if (config.errorHandler) {
                         config.errorHandler(err);
                     } else {
                         console.error(`failed to initialize module=${moduleName} error=${err}`);
                     }
-                } finally {
-                    waiting.forEach((request) => {
-                        request.errorCallback?.(err);
-                    });
+                } catch (e) {
+                    handlerFailed = true;
+                    handlerException = e;
+                }
+                try {
+                    Impl.notify(waiting, request => request.errorCallback?.(err));
+                } catch (e) {
+                    if (!handlerFailed) {
+                        throw e;
+                    }
+                }
+                if (handlerFailed) {
+                    throw handlerException;
                 }
             } else {
                 module.instance = instance;
                 const waiting = module.callbacks;
                 module.callbacks = [];
-                waiting.forEach((request) => {
-                    request.callback(instance);
-                });
+                Impl.notify(waiting, request => request.callback(instance));
             }
         });
     }
