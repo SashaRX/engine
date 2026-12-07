@@ -311,6 +311,12 @@ class SogParser {
                 data?.destroy();
                 releaseAll();
             }
+            // a load aborted in the meantime (for example unloaded while the ZSTD decoder module
+            // loads) completes without reporting the error
+            if (this._shouldAbort(asset, unloaded)) {
+                callback(null, null);
+                return;
+            }
             throw err;
         }
 

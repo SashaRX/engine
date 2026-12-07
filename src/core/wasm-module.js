@@ -133,7 +133,8 @@ class Impl {
     }
 
     static initialize(moduleName, module) {
-        if (module.initializing) {
+        // without a configuration the requests keep waiting, and a later setConfig loads the module
+        if (module.initializing || !module.config) {
             return;
         }
 

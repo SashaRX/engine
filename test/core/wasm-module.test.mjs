@@ -263,6 +263,93 @@ describe('WasmModule', function () {
             expect(await retry).to.deep.equal({ instance: 'instance' });
         });
 
+        it('keeps the waiting requests when the configuration is cleared, for a later configuration', async function () {
+            const name = uniqueName();
+            const first = request(name);
+            const second = request(name);
+
+            // clearing a configuration that was never set starts no load and leaves the requests waiting
+            expect(() => WasmModule.setConfig(name)).to.not.throw();
+            expect(() => WasmModule.setConfig(name, null)).to.not.throw();
+            expect(scripts).to.have.lengthOf(0);
+
+            // the next configuration loads the module and serves both requests
+            WasmModule.setConfig(name, { glueUrl: 'glue.js', wasmUrl: 'module.wasm' });
+            expect(scripts).to.have.lengthOf(1);
+            loadScript(0, () => {
+                window[name] = () => Promise.resolve('instance');
+            });
+            expect(await Promise.all([first, second])).to.deep.equal([{ instance: 'instance' }, { instance: 'instance' }]);
+        });
+
+        it('loads the module again for a configuration set after a failure and a cleared configuration', async function () {
+            const name = uniqueName();
+            WasmModule.setConfig(name, { glueUrl: 'glue.js', wasmUrl: 'module.wasm', errorHandler() {} });
+            const failed = request(name);
+            const waiting = new Promise((resolve) => {
+                WasmModule.getInstance(name, resolve);
+            });
+            failScript(0);
+            expect((await failed).error).to.contain('glue.js');
+
+            // the request without an error callback still waits; clearing the configuration keeps it
+            expect(() => WasmModule.setConfig(name)).to.not.throw();
+            const retry = request(name);
+            expect(scripts).to.have.lengthOf(1);
+
+            WasmModule.setConfig(name, { glueUrl: 'glue2.js', wasmUrl: 'module.wasm', errorHandler() {} });
+            expect(scripts).to.have.lengthOf(2);
+            loadScript(1, () => {
+                window[name] = () => Promise.resolve('instance');
+            });
+            expect(await retry).to.deep.equal({ instance: 'instance' });
+            expect(await waiting).to.equal('instance');
+        });
+
+        it('serves parallel requests from one load, also when the configuration changes during it', async function () {
+            const name = uniqueName();
+            WasmModule.setConfig(name, { glueUrl: 'glue.js', wasmUrl: 'module.wasm', errorHandler() {} });
+            const first = request(name);
+            const second = request(name);
+
+            // a configuration change during the load neither restarts nor cancels it
+            WasmModule.setConfig(name, { glueUrl: 'glue2.js', wasmUrl: 'module.wasm' });
+            WasmModule.setConfig(name);
+            const third = request(name);
+            expect(scripts).to.have.lengthOf(1);
+
+            loadScript(0, () => {
+                window[name] = () => Promise.resolve('instance');
+            });
+            expect(await Promise.all([first, second, third])).to.deep.equal([
+                { instance: 'instance' }, { instance: 'instance' }, { instance: 'instance' }
+            ]);
+
+            // a loaded instance is given to later requests without a configuration
+            expect(await request(name)).to.deep.equal({ instance: 'instance' });
+            expect(scripts).to.have.lengthOf(1);
+        });
+
+        it('fails parallel requests with error callbacks and serves them after reconfiguring', async function () {
+            // the ZSTD decoder pattern of the SPZ v4 and SOG parsers: every request has an error callback
+            const name = uniqueName();
+            WasmModule.setConfig(name, { glueUrl: 'glue.js', wasmUrl: 'module.wasm', errorHandler() {} });
+            const pending = [request(name), request(name)];
+            failScript(0);
+            for (const result of await Promise.all(pending)) {
+                expect(result.error).to.contain('glue.js');
+            }
+
+            WasmModule.setConfig(name, { glueUrl: 'glue2.js', wasmUrl: 'module.wasm', errorHandler() {} });
+            expect(scripts).to.have.lengthOf(1);
+            const served = [request(name), request(name)];
+            expect(scripts).to.have.lengthOf(2);
+            loadScript(1, () => {
+                window[name] = () => Promise.resolve('instance');
+            });
+            expect(await Promise.all(served)).to.deep.equal([{ instance: 'instance' }, { instance: 'instance' }]);
+        });
+
         it('keeps a request without an error callback for a later successful load', async function () {
             const name = uniqueName();
             WasmModule.setConfig(name, { glueUrl: 'glue.js', wasmUrl: 'module.wasm', errorHandler() {} });

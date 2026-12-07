@@ -1,6 +1,6 @@
 import { expect } from 'chai';
 import { strToU8, zipSync } from 'fflate';
-import { restore, stub } from 'sinon';
+import { restore, spy, stub } from 'sinon';
 
 import { WasmModule } from '../../../src/core/wasm-module.js';
 import { Asset } from '../../../src/framework/asset/asset.js';
@@ -282,6 +282,119 @@ describe('SogParser', function () {
         }
         expect(String(err)).to.contain('ZSTD decoder');
         expect(sog.resources).to.be.empty;
+    });
+
+    // Loads of zstd compressed integer blind data, two per parser, wait in parallel on one ZSTD
+    // decoder module load, and the first of each pair is unloaded meanwhile. `settle(script)` loads
+    // or fails the module's script. Resolves, per parser, with how the unloaded and the kept load
+    // settled: `{ event: 'load', resource }` or `{ event: 'error', err }`.
+    const loadUnloadedWhileZstdLoads = async (parsers, settle) => {
+        WasmModule.setConfig('ZstdDecoderModule', { glueUrl: 'zstd.js', wasmUrl: 'zstd.wasm', errorHandler() {} });
+        const scripts = [];
+        const appendChild = document.body.appendChild.bind(document.body);
+        stub(document.body, 'appendChild').callsFake((node) => {
+            if (node.tagName === 'SCRIPT') {
+                scripts.push(node);
+                return node;
+            }
+            return appendChild(node);
+        });
+        const requests = spy(WasmModule, 'getInstance');
+
+        const meta = {
+            ...META,
+            version: 3,
+            means: { ...META.means, mins: [0, 0, 0], maxs: [1, 1, 1] },
+            blind: [{
+                files: ['blind_0.bin'],
+                format: 'r32u',
+                compression: 'zstd',
+                fields: [{ name: 'id', type: 'uint', channel: 'R', bits: 32 }]
+            }]
+        };
+        const archive = zipSync({
+            'meta.json': strToU8(JSON.stringify(meta)),
+            'blind_0.bin': new Uint8Array(4)
+        }, { level: 0 });
+        const pairs = parsers.map(Parser => ['unloaded', 'kept'].map((name) => {
+            const sog = new Asset(`${Parser.name}-${name}`, 'gsplat', {
+                url: Parser === SogBundleParser ? `assets/splats/${name}.sog` : `assets/splats/${name}/meta.json`,
+                contents: archive.buffer
+            });
+            app.assets.add(sog);
+            return sog;
+        }));
+
+        stub(http, 'get').callsFake((url, options, callback) => {
+            callback(null, url.endsWith('blind_0.bin') ? new ArrayBuffer(4) : meta);
+        });
+        const load = app.assets.load;
+        stub(app.assets, 'load').callsFake((asset) => {
+            if (asset.type !== 'texture') {
+                load.call(app.assets, asset);
+            } else {
+                asset.resource = new Texture(app.graphicsDevice, { width: 1, height: 1 });
+                asset.loaded = true;
+                asset.fire('load', asset);
+            }
+        });
+        stub(GSplatSogData.prototype, 'prepareCodebook');
+        stub(GSplatSogData.prototype, 'prepareGpuData').resolves();
+
+        const settled = pairs.map(pair => Promise.all(pair.map(sog => Promise.race([
+            new Promise((resolve) => {
+                sog.once('load', () => resolve({ event: 'load', resource: sog.resource }));
+                sog.once('error', err => resolve({ event: 'error', err }));
+                app.assets.load(sog);
+            }),
+            new Promise((resolve, reject) => {
+                setTimeout(() => reject(new Error(`the load of ${sog.name} did not settle`)), 1000);
+            })
+        ]))));
+
+        try {
+            // every load waits on the one decoder module load
+            await new Promise((resolve) => {
+                const poll = () => (requests.callCount < 2 * parsers.length ? setTimeout(poll, 0) : resolve());
+                poll();
+            });
+            expect(scripts).to.have.lengthOf(1);
+
+            pairs.forEach(([unloaded]) => unloaded.unload());
+            settle(scripts[0]);
+            return (await Promise.all(settled)).map(([unloaded, kept]) => ({ unloaded, kept }));
+        } finally {
+            WasmModule.setConfig('ZstdDecoderModule', null);
+        }
+    };
+
+    [SogParser, SogBundleParser].forEach((Parser) => {
+        it(`${Parser.name} completes a load unloaded while the ZSTD decoder module fails to load without an error`, async function () {
+            const [{ unloaded, kept }] = await loadUnloadedWhileZstdLoads([Parser], script => script.onerror());
+
+            expect(unloaded.event).to.equal('load');
+            expect(unloaded.resource).to.equal(null);
+            expect(kept.event).to.equal('error');
+            expect(String(kept.err)).to.contain('ZSTD decoder');
+        });
+    });
+
+    // The module state is static and a loaded instance stays, so this runs after every test that
+    // needs the ZSTD decoder module to load or fail, and covers both parsers in one load.
+    it('completes loads unloaded while the ZSTD decoder module loads without a resource', async function () {
+        const results = await loadUnloadedWhileZstdLoads([SogParser, SogBundleParser], (script) => {
+            window.ZstdDecoderModule = () => Promise.resolve({
+                decompress: (src, size) => new Uint8Array(size)
+            });
+            script.onload();
+        });
+
+        for (const { unloaded, kept } of results) {
+            expect(unloaded.event).to.equal('load');
+            expect(unloaded.resource).to.equal(null);
+            expect(kept.event).to.equal('load', String(kept.err));
+            expect(kept.resource).to.not.equal(null);
+        }
     });
 
     // Nothing cancels an in-flight request, so a load callback can run after app.destroy(). That

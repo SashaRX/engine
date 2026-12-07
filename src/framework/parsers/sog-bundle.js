@@ -208,11 +208,11 @@ class SogBundleParser {
         let data = null;
         let resource = null;
 
+        // Track if asset was unloaded during async loading
+        let unloaded = false;
+
         try {
             const cache = getSogTextureCache(this);
-
-            // Track if asset was unloaded during async loading
-            let unloaded = false;
 
             // When the parent gsplat asset unloads while the textures still load (cancellation),
             // release them; the texture cache destroys a texture once nothing else holds it.
@@ -404,6 +404,12 @@ class SogBundleParser {
                 // handles are released once, so this is safe after a data.destroy() too
                 data?.destroy();
                 releaseAll();
+            }
+            // a load aborted in the meantime (for example unloaded while the ZSTD decoder module
+            // loads) completes without reporting the error
+            if (this._shouldAbort(asset, unloaded)) {
+                callback(null, null);
+                return;
             }
             callback(err);
         }
