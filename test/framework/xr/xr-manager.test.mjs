@@ -1,7 +1,8 @@
 import { expect } from 'chai';
-import { replace, restore, spy } from 'sinon';
+import { replace, restore, spy, stub } from 'sinon';
 
 import { createController, createFrame, createViewerFrame, FakeAnimationFrames, FakeXRSystem } from './fake-webxr.mjs';
+import { Debug } from '../../../src/core/debug.js';
 import { Vec3 } from '../../../src/core/math/vec3.js';
 import { platform } from '../../../src/core/platform.js';
 import { Entity } from '../../../src/framework/entity.js';
@@ -20,6 +21,8 @@ describe('XrManager', function () {
     let camera;
     let xr;
     let attachPresentation;
+    let setFramebufferScaleFactor;
+    let presentationLayer;
 
     /**
      * Starts an immersive VR session.
@@ -75,8 +78,14 @@ describe('XrManager', function () {
         attachPresentation = (session, options) => {
             session.updateRenderState({ depthNear: options.depthNear, depthFar: options.depthFar });
         };
+        setFramebufferScaleFactor = spy();
+        presentationLayer = null;
         app.graphicsDevice.createXrBridgeImpl = () => ({
             attachPresentation: (session, options) => attachPresentation(session, options),
+            setFramebufferScaleFactor: scale => setFramebufferScaleFactor(scale),
+            get presentationLayer() {
+                return presentationLayer;
+            },
             releasePresentation: () => {},
             beginFrame: () => {},
             endFrame: () => {},
@@ -336,6 +345,124 @@ describe('XrManager', function () {
             expect(await startVr(other)).to.be.null;
             app.xr.update(createViewerFrame(xr.sessions[1]));
             expect(other.camera.fov).to.be.closeTo(90, 1e-4);
+        });
+
+    });
+
+    describe('#framebufferScaleFactor', function () {
+
+        /**
+         * Records the framebuffer scale factor of every layer the sessions start with.
+         *
+         * @returns {number[]} The scale factors.
+         */
+        const recordStartScales = () => {
+            const scales = [];
+            const attach = attachPresentation;
+            attachPresentation = (session, options) => {
+                scales.push(options.framebufferScaleFactor);
+                attach(session, options);
+            };
+            return scales;
+        };
+
+        it('makes the layer of the session again at a new scale, scaled as the one it started with', async function () {
+            app.graphicsDevice.maxPixelRatio = 2;
+            const scales = recordStartScales();
+
+            expect(await startVr()).to.be.null;
+            expect(scales).to.deep.equal([2]);
+
+            app.xr.framebufferScaleFactor = 0.5;
+            expect(app.xr.framebufferScaleFactor).to.equal(0.5);
+            expect(setFramebufferScaleFactor.calledOnceWithExactly(1)).to.be.true;
+
+            // the same scale again makes no new layer
+            app.xr.framebufferScaleFactor = 0.5;
+            expect(setFramebufferScaleFactor.calledOnce).to.be.true;
+        });
+
+        it('starts a session at a scale set while it starts', async function () {
+            const scales = recordStartScales();
+
+            const started = startVr();
+            app.xr.framebufferScaleFactor = 0.7;
+            expect(await started).to.be.null;
+            expect(scales).to.deep.equal([0.7]);
+            expect(setFramebufferScaleFactor.called).to.be.false;
+        });
+
+        it('ignores a scale set with no session, or once the session starts to end', async function () {
+            const events = recordEvents();
+
+            app.xr.framebufferScaleFactor = 0.5;
+            expect(app.xr.framebufferScaleFactor).to.equal(1);
+
+            // between the end of the session and its end event, and in its end handlers, the
+            // session can no longer present a new layer
+            expect(await startVr()).to.be.null;
+            app.xr.on('end', () => {
+                app.xr.framebufferScaleFactor = 0.25;
+            });
+            const session = app.xr.session;
+            app.xr.end();
+            app.xr.framebufferScaleFactor = 0.5;
+            await session.endEventFired;
+            expect(setFramebufferScaleFactor.called).to.be.false;
+            expect(app.xr.framebufferScaleFactor).to.equal(1);
+
+            // the next session starts at its own scale, and takes changes again
+            expect(await startVr()).to.be.null;
+            expect(app.xr.framebufferScaleFactor).to.equal(1);
+            app.xr.framebufferScaleFactor = 0.5;
+            expect(setFramebufferScaleFactor.calledOnceWithExactly(0.5)).to.be.true;
+            expect(events.errors).to.be.empty;
+        });
+
+    });
+
+    describe('#fixedFoveation', function () {
+
+        let warnOnce;
+
+        beforeEach(async function () {
+            warnOnce = stub(Debug, 'warnOnce');
+
+            // a session that presents a layer with fixed foveation
+            presentationLayer = { fixedFoveation: 0 };
+            expect(await startVr()).to.be.null;
+        });
+
+        it('warns that it has no effect on WebGL while the graphics device renders with MSAA', function () {
+            app.graphicsDevice.isWebGL2 = true;
+            app.graphicsDevice.samples = 4;
+
+            app.xr.fixedFoveation = 0.5;
+
+            expect(presentationLayer.fixedFoveation).to.equal(0.5);
+            expect(app.xr.fixedFoveation).to.equal(0.5);
+            expect(warnOnce.calledOnce).to.be.true;
+            expect(warnOnce.firstCall.args[0]).to.include('MSAA');
+        });
+
+        it('sets it without a warning on WebGL without MSAA', function () {
+            app.graphicsDevice.isWebGL2 = true;
+            app.graphicsDevice.samples = 1;
+
+            app.xr.fixedFoveation = 0.5;
+
+            expect(presentationLayer.fixedFoveation).to.equal(0.5);
+            expect(warnOnce.called).to.be.false;
+        });
+
+        it('sets it without a warning on WebGPU with MSAA, which foveation applies to', function () {
+            app.graphicsDevice.isWebGPU = true;
+            app.graphicsDevice.samples = 4;
+
+            app.xr.fixedFoveation = 0.5;
+
+            expect(presentationLayer.fixedFoveation).to.equal(0.5);
+            expect(warnOnce.called).to.be.false;
         });
 
     });
